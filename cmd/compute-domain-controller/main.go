@@ -69,6 +69,7 @@ type Flags struct {
 	maxNodesPerIMEXDomain int
 	logVerbosityCDDaemon  int
 
+	computeDomainMode   string
 	imexDaemonLifecycle string
 	imexMode            string
 	imexIsolation       string
@@ -155,6 +156,13 @@ func newApp() *cli.App {
 			Value:       defaultMaxNodesPerIMEXDomain,
 			EnvVars:     []string{"MAX_NODES_PER_IMEX_DOMAIN"},
 			Destination: &flags.maxNodesPerIMEXDomain,
+		},
+		&cli.StringFlag{
+			Name:        "compute-domain-mode",
+			Usage:       "How ComputeDomains are orchestrated: crd (default; per-workload ComputeDomain CRs) or claim (cluster-scoped per-clique DRA ResourceSlices).",
+			Value:       string(imex.ComputeDomainModeCRD),
+			Destination: &flags.computeDomainMode,
+			EnvVars:     []string{"COMPUTE_DOMAIN_MODE"},
 		},
 		&cli.StringFlag{
 			Name:        "imex-daemon-lifecycle",
@@ -250,7 +258,7 @@ func newApp() *cli.App {
 				return fmt.Errorf("feature gate validation failed: %w", err)
 			}
 
-			imexConfig, warnings, err := imex.ResolveConfig(flags.imexDaemonLifecycle, flags.imexMode, flags.imexIsolation)
+			imexConfig, warnings, err := imex.ResolveConfig(flags.computeDomainMode, flags.imexDaemonLifecycle, flags.imexMode, flags.imexIsolation)
 			for _, warning := range warnings {
 				klog.Warning(warning)
 			}
