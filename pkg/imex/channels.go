@@ -55,6 +55,17 @@ const (
 	// daemons, set by the controller.
 	ChannelAdmittedCondition = "compute-domain.nvidia.com/ChannelAdmitted"
 	ChannelRejectedCondition = "compute-domain.nvidia.com/ChannelRejected"
+
+	// DomainDeviceName is the single device published in each cluster-scoped
+	// per-clique ResourceSlice in compute-domain claim mode.
+	DomainDeviceName = "domain"
+
+	// DomainDeviceType is the type attribute of DomainDeviceName.
+	DomainDeviceType = "domain"
+
+	// DomainPoolPrefix prefixes the ResourcePool name of each cluster-scoped
+	// per-clique ResourceSlice.
+	DomainPoolPrefix = "nvlink-domain-"
 )
 
 // ChannelAllocation is the data of an allocated ChannelDeviceName in the
