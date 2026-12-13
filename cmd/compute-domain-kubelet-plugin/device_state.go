@@ -236,6 +236,10 @@ func (s *DeviceState) Prepare(ctx context.Context, claim *resourceapi.ResourceCl
 		return nil, permanentError{fmt.Errorf("stale prepare for claim %s: claim prepare was already aborted", ResourceClaimToString(claim))}
 	}
 
+	if hasDomainDevice(&claim.Status) {
+		return s.prepareDomainClaim(ctx, checkpoint, claim)
+	}
+
 	// The preflight reads only the claim and state fixed for this process, so a
 	// claim it rejects can never succeed. Fail it permanently before the
 	// retryable overlap check, and before checkpointing an entry that Unprepare
@@ -665,7 +669,7 @@ func (s *DeviceState) applyPreparePlan(ctx context.Context, claim *resourceapi.R
 			if d := s.cdi.GetStandardDevice(s.allocatable[result.Device]); d != "" {
 				cdiDevices = append(cdiDevices, d)
 			}
-			if d := s.cdi.GetClaimDevice(string(claim.UID), s.allocatable[result.Device], preparedDeviceGroupConfigState[c].containerEdits); d != "" {
+			if d := s.cdi.GetClaimDevice(string(claim.UID), result.Device, preparedDeviceGroupConfigState[c].containerEdits); d != "" {
 				cdiDevices = append(cdiDevices, d)
 			}
 
@@ -705,6 +709,10 @@ func (s *DeviceState) applyPreparePlan(ctx context.Context, claim *resourceapi.R
 }
 
 func (s *DeviceState) unprepareDevices(ctx context.Context, claimUID string, cs *resourceapi.ResourceClaimStatus, checkpoint *Checkpoint) error {
+	if hasDomainDevice(cs) {
+		return s.unprepareDomainClaim(ctx, claimUID, cs, checkpoint)
+	}
+
 	// Generate a mapping of each OpaqueDeviceConfigs to the Device.Results it
 	// applies to. Non-strict decoding: do not error out on unknown fields (data
 	// source is checkpointed JSON written by potentially newer versions of this

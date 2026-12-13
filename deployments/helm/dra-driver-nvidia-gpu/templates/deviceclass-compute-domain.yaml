@@ -1,0 +1,11 @@
+{{- if and .Values.resources.computeDomains.enabled (eq (include "dra-driver-nvidia-gpu.computeDomainMode" .) "claim") }}
+---
+apiVersion: {{ include "dra-driver-nvidia-gpu.resourceApiVersion" . }}
+kind: DeviceClass
+metadata:
+  name: compute-domain.nvidia.com
+spec:
+  selectors:
+  - cel:
+      expression: "device.driver == 'compute-domain.nvidia.com' && device.attributes['compute-domain.nvidia.com'].type == 'domain'"
+{{- end }}

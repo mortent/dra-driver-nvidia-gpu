@@ -36,8 +36,7 @@ func TestClaimSpecResolvesSharedChannelDevice(t *testing.T) {
 	h := &CDIHandler{cache: cache, vendor: cdiVendor, claimClass: cdiClaimClass}
 
 	edits := &cdiapi.ContainerEdits{ContainerEdits: &cdispec.ContainerEdits{Env: []string{"A=1"}}}
-	allocatable := &AllocatableDevice{Channel: &ComputeDomainChannelInfo{ID: sharedChannelID}}
-	id := h.GetClaimDevice("uid", allocatable, edits)
+	id := h.GetClaimDevice("uid", imex.ChannelDeviceName, edits)
 	require.NotEmpty(t, id)
 
 	prepared := PreparedDevices{{
@@ -48,6 +47,28 @@ func TestClaimSpecResolvesSharedChannelDevice(t *testing.T) {
 		}}},
 	}}
 	require.NoError(t, h.CreateClaimSpecFile("uid", prepared))
+	require.NoError(t, cache.Refresh())
+
+	assert.NotNil(t, cache.GetDevice(id), "CDI device %s must resolve", id)
+}
+
+func TestClaimSpecResolvesDomainDevice(t *testing.T) {
+	cache, err := cdiapi.NewCache(cdiapi.WithSpecDirs(t.TempDir()), cdiapi.WithAutoRefresh(false))
+	require.NoError(t, err)
+	h := &CDIHandler{cache: cache, vendor: cdiVendor, claimClass: cdiClaimClass}
+
+	edits := &cdiapi.ContainerEdits{ContainerEdits: &cdispec.ContainerEdits{Env: []string{"IMEX=1"}}}
+	id := h.GetClaimDevice("claim-uid", imex.DomainDeviceName, edits)
+	require.Equal(t, "k8s.compute-domain.nvidia.com/claim=claim-uid-domain", id)
+
+	prepared := PreparedDevices{{
+		ConfigState: DeviceConfigState{containerEdits: edits, channelID: 3},
+		Devices: PreparedDeviceList{{Channel: &PreparedComputeDomainChannel{
+			Info:   &ComputeDomainChannelInfo{ID: 3},
+			Device: &CheckpointedDevice{DeviceName: imex.DomainDeviceName, CDIDeviceIDs: []string{id}},
+		}}},
+	}}
+	require.NoError(t, h.CreateClaimSpecFile("claim-uid", prepared))
 	require.NoError(t, cache.Refresh())
 
 	assert.NotNil(t, cache.GetDevice(id), "CDI device %s must resolve", id)
