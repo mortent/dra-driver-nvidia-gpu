@@ -104,6 +104,36 @@ func DecodeChannelAllocation(data *runtime.RawExtension) (*ChannelAllocation, er
 	return &a, nil
 }
 
+// DecodeDomainChannelAllocation strictly decodes a domain claim's channel
+// allocation from device status data. Unlike DecodeChannelAllocation, it
+// requires an explicit channel field in [1, MaxChannels) (forbidding legacy
+// shared channel 0 and omitted fields) and a non-empty IMEXDomain.
+func DecodeDomainChannelAllocation(data *runtime.RawExtension) (*ChannelAllocation, error) {
+	if data == nil || len(data.Raw) == 0 {
+		return nil, nil
+	}
+	var raw struct {
+		Channel    *int   `json:"channel"`
+		IMEXDomain string `json:"imexDomain"`
+	}
+	if err := json.Unmarshal(data.Raw, &raw); err != nil {
+		return nil, fmt.Errorf("error decoding domain channel allocation: %w", err)
+	}
+	if raw.Channel == nil {
+		return nil, fmt.Errorf("domain channel allocation is missing required channel field")
+	}
+	if *raw.Channel < 1 || *raw.Channel >= MaxChannels {
+		return nil, fmt.Errorf("domain channel %d out of range [1, %d)", *raw.Channel, MaxChannels)
+	}
+	if raw.IMEXDomain == "" {
+		return nil, fmt.Errorf("domain channel allocation is missing required imexDomain field")
+	}
+	return &ChannelAllocation{
+		Channel:    *raw.Channel,
+		IMEXDomain: raw.IMEXDomain,
+	}, nil
+}
+
 // ValidateMaxChannels validates the imex-max-channels flag.
 func ValidateMaxChannels(maxChannels int) error {
 	if maxChannels < 1 || maxChannels > MaxChannels {

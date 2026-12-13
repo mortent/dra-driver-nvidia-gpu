@@ -40,6 +40,71 @@ func TestChannelAllocationRoundTrip(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestDecodeDomainChannelAllocation(t *testing.T) {
+	tests := map[string]struct {
+		data    *runtime.RawExtension
+		want    *ChannelAllocation
+		wantErr string
+	}{
+		"nil data": {
+			data: nil,
+			want: nil,
+		},
+		"empty raw data": {
+			data: &runtime.RawExtension{},
+			want: nil,
+		},
+		"valid allocation": {
+			data: &runtime.RawExtension{Raw: []byte(`{"channel":5,"imexDomain":"cluster-a.100"}`)},
+			want: &ChannelAllocation{Channel: 5, IMEXDomain: "cluster-a.100"},
+		},
+		"upper bound channel": {
+			data: &runtime.RawExtension{Raw: []byte(`{"channel":2047,"imexDomain":"cluster-a.100"}`)},
+			want: &ChannelAllocation{Channel: 2047, IMEXDomain: "cluster-a.100"},
+		},
+		"missing channel field rejected": {
+			data:    &runtime.RawExtension{Raw: []byte(`{"imexDomain":"cluster-a.100"}`)},
+			wantErr: "missing required channel",
+		},
+		"empty json object rejected": {
+			data:    &runtime.RawExtension{Raw: []byte(`{}`)},
+			wantErr: "missing required channel",
+		},
+		"channel zero rejected": {
+			data:    &runtime.RawExtension{Raw: []byte(`{"channel":0,"imexDomain":"cluster-a.100"}`)},
+			wantErr: "out of range [1, 2048)",
+		},
+		"negative channel rejected": {
+			data:    &runtime.RawExtension{Raw: []byte(`{"channel":-1,"imexDomain":"cluster-a.100"}`)},
+			wantErr: "out of range [1, 2048)",
+		},
+		"channel at max rejected": {
+			data:    &runtime.RawExtension{Raw: []byte(`{"channel":2048,"imexDomain":"cluster-a.100"}`)},
+			wantErr: "out of range [1, 2048)",
+		},
+		"missing imexDomain rejected": {
+			data:    &runtime.RawExtension{Raw: []byte(`{"channel":3}`)},
+			wantErr: "missing required imexDomain",
+		},
+		"invalid json rejected": {
+			data:    &runtime.RawExtension{Raw: []byte(`{not-json`)},
+			wantErr: "error decoding domain channel allocation",
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			got, err := DecodeDomainChannelAllocation(tc.data)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
 func TestValidateMaxChannels(t *testing.T) {
 	tests := map[string]struct {
 		maxChannels int
