@@ -33,6 +33,7 @@ func setGates(t *testing.T, enabled ...featuregate.Feature) {
 		string(featuregates.HostManagedIMEXDaemon):            false,
 		string(featuregates.ComputeDomainChannelReservations): false,
 		string(featuregates.ComputeDomainDaemonSet):           false,
+		string(featuregates.ComputeDomainClaims):              false,
 	}
 	restore := make(map[string]bool, len(gates))
 	for name := range gates {
@@ -82,6 +83,32 @@ func TestConfigValidate(t *testing.T) {
 			config:  Config{DaemonLifecycle: "bogus"},
 			wantErr: "unknown imex.daemonLifecycle",
 		},
+		"crd mode explicit": {
+			config: Config{ComputeDomainMode: ComputeDomainModeCRD, DaemonLifecycle: DaemonLifecyclePerComputeDomain},
+		},
+		"unknown compute-domain mode": {
+			config:  Config{ComputeDomainMode: "bogus", DaemonLifecycle: DaemonLifecycleStatic},
+			wantErr: "unknown compute-domain mode",
+		},
+		"claim mode requires ComputeDomainClaims gate": {
+			config:  Config{ComputeDomainMode: ComputeDomainModeClaim, DaemonLifecycle: DaemonLifecycleStatic},
+			gates:   []featuregate.Feature{featuregates.ComputeDomainDaemonSet, featuregates.ComputeDomainChannelReservations},
+			wantErr: "ComputeDomainClaims",
+		},
+		"claim mode requires static lifecycle": {
+			config:  Config{ComputeDomainMode: ComputeDomainModeClaim, DaemonLifecycle: DaemonLifecyclePerComputeDomain},
+			gates:   []featuregate.Feature{featuregates.ComputeDomainClaims},
+			wantErr: `requires imex.daemonLifecycle="static"`,
+		},
+		"claim mode still requires static lifecycle gates": {
+			config:  Config{ComputeDomainMode: ComputeDomainModeClaim, DaemonLifecycle: DaemonLifecycleStatic},
+			gates:   []featuregate.Feature{featuregates.ComputeDomainClaims, featuregates.ComputeDomainDaemonSet},
+			wantErr: "ComputeDomainChannelReservations",
+		},
+		"claim mode valid with static and required gates": {
+			config: Config{ComputeDomainMode: ComputeDomainModeClaim, DaemonLifecycle: DaemonLifecycleStatic},
+			gates:  []featuregate.Feature{featuregates.ComputeDomainClaims, featuregates.ComputeDomainDaemonSet, featuregates.ComputeDomainChannelReservations},
+		},
 	}
 
 	for name, tc := range tests {
@@ -99,10 +126,11 @@ func TestConfigValidate(t *testing.T) {
 
 func TestResolveConfig(t *testing.T) {
 	tests := map[string]struct {
-		lifecycle, mode, isolation string
-		want                       DaemonLifecycle
-		wantWarnings               int
-		wantErr                    string
+		cdMode, lifecycle, mode, isolation string
+		wantMode                           ComputeDomainMode
+		want                               DaemonLifecycle
+		wantWarnings                       int
+		wantErr                            string
 	}{
 		"defaults to perComputeDomain": {
 			want: DaemonLifecyclePerComputeDomain,
@@ -139,15 +167,49 @@ func TestResolveConfig(t *testing.T) {
 			want:         DaemonLifecyclePerComputeDomain,
 			wantWarnings: 1,
 		},
+		"claim with static": {
+			cdMode:    "claim",
+			lifecycle: "static",
+			wantMode:  ComputeDomainModeClaim,
+			want:      DaemonLifecycleStatic,
+		},
+		"claim rejects deprecated imex.mode": {
+			cdMode:    "claim",
+			lifecycle: "static",
+			mode:      "driverManaged",
+			wantErr:   "deprecated imex.mode and imex.isolation",
+		},
+		"claim rejects deprecated imex.isolation": {
+			cdMode:    "claim",
+			lifecycle: "static",
+			isolation: "channel",
+			wantErr:   "deprecated imex.mode and imex.isolation",
+		},
+		"unknown compute-domain mode": {
+			cdMode:  "invalid",
+			wantErr: "unknown compute-domain mode",
+		},
+		"crd still accepts deprecated imex.mode with warning": {
+			cdMode:       "crd",
+			mode:         "hostManaged",
+			wantMode:     ComputeDomainModeCRD,
+			want:         DaemonLifecycleHostManaged,
+			wantWarnings: 1,
+		},
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
-			config, warnings, err := ResolveConfig(tc.lifecycle, tc.mode, tc.isolation)
+			config, warnings, err := ResolveConfig(tc.cdMode, tc.lifecycle, tc.mode, tc.isolation)
 			if tc.wantErr != "" {
 				require.ErrorContains(t, err, tc.wantErr)
 				return
 			}
 			require.NoError(t, err)
+			wantMode := tc.wantMode
+			if wantMode == "" {
+				wantMode = ComputeDomainModeCRD
+			}
+			require.Equal(t, wantMode, config.ComputeDomainMode)
 			require.Equal(t, tc.want, config.DaemonLifecycle)
 			require.Len(t, warnings, tc.wantWarnings, warnings)
 		})
@@ -155,10 +217,10 @@ func TestResolveConfig(t *testing.T) {
 }
 
 func TestConfigSharedIMEXDaemons(t *testing.T) {
-	host := Config{DaemonLifecycle: DaemonLifecycleHostManaged}
+	host := Config{ComputeDomainMode: ComputeDomainModeCRD, DaemonLifecycle: DaemonLifecycleHostManaged}
 	require.True(t, host.EffectiveHostManaged())
 	require.True(t, host.SharedIMEXDaemons())
-	require.Equal(t, "daemonLifecycle=hostManaged", host.String())
+	require.Equal(t, "mode=crd, daemonLifecycle=hostManaged", host.String())
 
 	perComputeDomain := Config{DaemonLifecycle: DaemonLifecyclePerComputeDomain}
 	require.False(t, perComputeDomain.EffectiveHostManaged())
@@ -170,4 +232,9 @@ func TestConfigSharedIMEXDaemons(t *testing.T) {
 	require.True(t, static.SharedIMEXDaemons())
 	require.False(t, static.EffectiveHostManaged())
 	require.False(t, host.StaticDaemon())
+
+	claim := Config{ComputeDomainMode: ComputeDomainModeClaim, DaemonLifecycle: DaemonLifecycleStatic}
+	require.True(t, claim.ClaimMode())
+	require.False(t, static.ClaimMode())
+	require.Equal(t, "mode=claim, daemonLifecycle=static", claim.String())
 }

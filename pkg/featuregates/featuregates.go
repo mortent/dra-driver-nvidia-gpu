@@ -128,6 +128,11 @@ const (
 	// IMEX daemon per node, managed through the ComputeDomainDaemonSet object,
 	// is shared by all ComputeDomains, each with its own IMEX channels.
 	ComputeDomainDaemonSet featuregate.Feature = "ComputeDomainDaemonSet"
+
+	// ComputeDomainClaims unlocks resources.computeDomains.mode=claim: replace
+	// per-workload ComputeDomain CRs with cluster-scoped per-clique DRA
+	// ResourceSlices on top of static IMEX daemons.
+	ComputeDomainClaims featuregate.Feature = "ComputeDomainClaims"
 )
 
 // Feature gate Version fields use driver SemVer major.minor.
@@ -258,6 +263,13 @@ var defaultFeatureGates = map[featuregate.Feature]featuregate.VersionedSpecs{
 			Version:    version.MajorMinor(0, 6),
 		},
 	},
+	ComputeDomainClaims: {
+		{
+			Default:    false,
+			PreRelease: featuregate.Alpha,
+			Version:    version.MajorMinor(0, 6),
+		},
+	},
 }
 
 var (
@@ -315,6 +327,11 @@ func ValidateFeatureGates() error {
 				return fmt.Errorf("feature gate %s requires %s to also be enabled", ComputeDomainDaemonSet, required)
 			}
 		}
+	}
+
+	// ComputeDomainClaims runs on top of static IMEX daemons.
+	if Enabled(ComputeDomainClaims) && !Enabled(ComputeDomainDaemonSet) {
+		return fmt.Errorf("feature gate %s requires %s to also be enabled", ComputeDomainClaims, ComputeDomainDaemonSet)
 	}
 
 	if Enabled(DynamicMIG) && Enabled(PassthroughSupport) {

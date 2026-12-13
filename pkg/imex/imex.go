@@ -53,38 +53,75 @@ const (
 	deprecatedModeHostManaged   = "hostManaged"
 )
 
-// Config is the resolved imex.daemonLifecycle configuration.
+// ComputeDomainMode selects whether ComputeDomains are orchestrated via
+// per-workload ComputeDomain CRs or cluster-scoped per-clique DRA claims.
+type ComputeDomainMode string
+
+const (
+	// ComputeDomainModeCRD is the default: workloads use per-workload
+	// ComputeDomain CRs.
+	ComputeDomainModeCRD ComputeDomainMode = "crd"
+
+	// ComputeDomainModeClaim replaces per-workload ComputeDomain CRs with
+	// cluster-scoped per-clique ResourceSlices backed by static IMEX daemons.
+	// Requires the ComputeDomainClaims feature gate and imex.daemonLifecycle=static.
+	ComputeDomainModeClaim ComputeDomainMode = "claim"
+)
+
+// Config is the resolved ComputeDomain mode and imex.daemonLifecycle
+// configuration.
 type Config struct {
-	DaemonLifecycle DaemonLifecycle
+	ComputeDomainMode ComputeDomainMode
+	DaemonLifecycle   DaemonLifecycle
 }
 
-// ResolveConfig resolves imex.daemonLifecycle, falling back to the deprecated
-// imex.mode so that values of earlier releases keep working. The deprecated
-// imex.isolation is ignored, as the ComputeDomainChannelReservations feature
-// gate and the ComputeDomain spec decide the channels of workloads. It returns
-// a warning for each deprecated value that is set.
-func ResolveConfig(lifecycle, mode, isolation string) (Config, []string, error) {
+// ResolveConfig resolves resources.computeDomains.mode and
+// imex.daemonLifecycle, falling back to the deprecated imex.mode so that
+// values of earlier releases keep working. The deprecated imex.isolation is
+// ignored, as the ComputeDomainChannelReservations feature gate and the
+// ComputeDomain spec decide the channels of workloads. When cdMode is "claim",
+// deprecated imex.mode and imex.isolation values are rejected instead of
+// accepted with warnings. It returns a warning for each deprecated value that
+// is set.
+func ResolveConfig(cdMode, lifecycle, imexMode, isolation string) (Config, []string, error) {
+	resolvedMode := ComputeDomainMode(cdMode)
+	if resolvedMode == "" {
+		resolvedMode = ComputeDomainModeCRD
+	}
+	switch resolvedMode {
+	case ComputeDomainModeCRD, ComputeDomainModeClaim:
+	default:
+		return Config{}, nil, fmt.Errorf("unknown compute-domain mode %q: must be %q or %q", cdMode, ComputeDomainModeCRD, ComputeDomainModeClaim)
+	}
+
+	if resolvedMode == ComputeDomainModeClaim && (imexMode != "" || isolation != "") {
+		return Config{}, nil, fmt.Errorf("deprecated imex.mode and imex.isolation are not supported with compute-domain mode %q", ComputeDomainModeClaim)
+	}
+
 	var warnings []string
-	if mode != "" {
-		warnings = append(warnings, fmt.Sprintf("imex.mode is deprecated, use imex.daemonLifecycle instead (imex.mode=%q)", mode))
+	if imexMode != "" {
+		warnings = append(warnings, fmt.Sprintf("imex.mode is deprecated, use imex.daemonLifecycle instead (imex.mode=%q)", imexMode))
 	}
 	if isolation != "" {
 		warnings = append(warnings, fmt.Sprintf("imex.isolation is deprecated and ignored, IMEX channels follow the ComputeDomainChannelReservations feature gate (imex.isolation=%q)", isolation))
 	}
-	switch mode {
+	switch imexMode {
 	case "", deprecatedModeDriverManaged, deprecatedModeHostManaged:
 	default:
-		return Config{}, warnings, fmt.Errorf("unknown imex.mode %q: must be %q or %q", mode, deprecatedModeDriverManaged, deprecatedModeHostManaged)
+		return Config{}, warnings, fmt.Errorf("unknown imex.mode %q: must be %q or %q", imexMode, deprecatedModeDriverManaged, deprecatedModeHostManaged)
 	}
 
-	config := Config{DaemonLifecycle: DaemonLifecycle(lifecycle)}
+	config := Config{
+		ComputeDomainMode: resolvedMode,
+		DaemonLifecycle:   DaemonLifecycle(lifecycle),
+	}
 	switch {
-	case lifecycle == "" && mode == deprecatedModeHostManaged:
+	case lifecycle == "" && imexMode == deprecatedModeHostManaged:
 		config.DaemonLifecycle = DaemonLifecycleHostManaged
 	case lifecycle == "":
 		config.DaemonLifecycle = DaemonLifecyclePerComputeDomain
-	case mode == deprecatedModeHostManaged && config.DaemonLifecycle != DaemonLifecycleHostManaged:
-		return Config{}, warnings, fmt.Errorf("imex.mode=%q contradicts imex.daemonLifecycle=%q, unset imex.mode", mode, lifecycle)
+	case imexMode == deprecatedModeHostManaged && config.DaemonLifecycle != DaemonLifecycleHostManaged:
+		return Config{}, warnings, fmt.Errorf("imex.mode=%q contradicts imex.daemonLifecycle=%q, unset imex.mode", imexMode, lifecycle)
 	}
 	return config, warnings, nil
 }
@@ -109,14 +146,32 @@ func (c Config) StaticDaemon() bool {
 	return c.DaemonLifecycle == DaemonLifecycleStatic
 }
 
-// String names the configuration for logs and errors.
-func (c Config) String() string {
-	return fmt.Sprintf("daemonLifecycle=%s", c.DaemonLifecycle)
+// ClaimMode reports whether cluster-wide compute-domain claim mode is active.
+func (c Config) ClaimMode() bool {
+	return c.ComputeDomainMode == ComputeDomainModeClaim
 }
 
-// Validate checks the daemon lifecycle against the feature gates that unlock
-// it.
+// String names the configuration for logs and errors.
+func (c Config) String() string {
+	return fmt.Sprintf("mode=%s, daemonLifecycle=%s", c.ComputeDomainMode, c.DaemonLifecycle)
+}
+
+// Validate checks the ComputeDomain mode and daemon lifecycle against the
+// feature gates that unlock them.
 func (c Config) Validate() error {
+	switch c.ComputeDomainMode {
+	case "", ComputeDomainModeCRD:
+	case ComputeDomainModeClaim:
+		if !featuregates.Enabled(featuregates.ComputeDomainClaims) {
+			return fmt.Errorf("compute-domain mode %q requires the %s feature gate to be enabled", ComputeDomainModeClaim, featuregates.ComputeDomainClaims)
+		}
+		if c.DaemonLifecycle != DaemonLifecycleStatic {
+			return fmt.Errorf("compute-domain mode %q requires imex.daemonLifecycle=%q, got %q", ComputeDomainModeClaim, DaemonLifecycleStatic, c.DaemonLifecycle)
+		}
+	default:
+		return fmt.Errorf("unknown compute-domain mode %q: must be %q or %q", c.ComputeDomainMode, ComputeDomainModeCRD, ComputeDomainModeClaim)
+	}
+
 	switch c.DaemonLifecycle {
 	case DaemonLifecyclePerComputeDomain:
 	case DaemonLifecycleStatic:
