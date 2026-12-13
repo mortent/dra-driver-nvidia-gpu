@@ -147,6 +147,7 @@ func TestDefaultFeatureGates(t *testing.T) {
 		require.False(t, fg.Enabled(TimeSlicingSettings), "TimeSlicingSettings should be disabled by default (alpha)")
 		require.False(t, fg.Enabled(HostManagedIMEXDaemon), "HostManagedIMEXDaemon should be disabled by default (alpha)")
 		require.False(t, fg.Enabled(NodeLocalFabricIPC), "NodeLocalFabricIPC should be disabled by default (alpha)")
+		require.False(t, fg.Enabled(ComputeDomainClaims), "ComputeDomainClaims should be disabled by default (alpha)")
 	})
 }
 
@@ -483,6 +484,19 @@ func TestValidateFeatureGates(t *testing.T) {
 			fgMap:       map[featuregate.Feature]bool{ComputeDomainDaemonSet: true, ComputeDomainChannelReservations: true, ComputeDomainCliques: true, IMEXDaemonsWithDNSNames: true},
 			expectError: false,
 			description: "should be valid with cliques, DNS names and channel reservations",
+		},
+		{
+			name:         "ComputeDomainClaims without ComputeDomainDaemonSet",
+			fgMap:        map[featuregate.Feature]bool{ComputeDomainClaims: true},
+			expectError:  true,
+			errorMessage: "feature gate ComputeDomainClaims requires ComputeDomainDaemonSet to also be enabled",
+			description:  "ComputeDomainClaims runs on top of static IMEX daemons",
+		},
+		{
+			name:        "ComputeDomainClaims with its dependencies",
+			fgMap:       map[featuregate.Feature]bool{ComputeDomainClaims: true, ComputeDomainDaemonSet: true, ComputeDomainChannelReservations: true, ComputeDomainCliques: true, IMEXDaemonsWithDNSNames: true},
+			expectError: false,
+			description: "should be valid with ComputeDomainDaemonSet and its dependencies",
 		},
 		{
 			name:         "DynamicMIG enabled with PassthroughSupport",
