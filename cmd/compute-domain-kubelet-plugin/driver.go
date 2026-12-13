@@ -54,6 +54,9 @@ func computeDomainPublishedDevices(allocatable AllocatableDevices, config *Confi
 	var devices []resourceapi.Device
 	for _, device := range allocatable {
 		if device.Type() == ComputeDomainChannelType {
+			if config.imexConfig.ClaimMode() {
+				continue
+			}
 			if device.Channel.ID > 0 || (device.Channel.Shared() && !reservations) {
 				continue
 			}
@@ -186,7 +189,9 @@ func NewDriver(ctx context.Context, config *Config) (*driver, error) {
 		return nil, err
 	}
 	driver.pluginhelper = helper
-	driver.publisher = newDevicePublisher(config, state.allocatable, helper.PublishResources)
+	if !config.imexConfig.ClaimMode() {
+		driver.publisher = newDevicePublisher(config, state.allocatable, helper.PublishResources)
+	}
 
 	if err := state.computeDomainManager.Start(ctx); err != nil {
 		return nil, fmt.Errorf("error starting ComputeDomain manager: %w", err)
@@ -203,7 +208,11 @@ func NewDriver(ctx context.Context, config *Config) (*driver, error) {
 	}
 	driver.healthcheck = healthcheck
 
-	if err := driver.startPublishing(ctx, config); err != nil {
+	if config.imexConfig.ClaimMode() {
+		if err := driver.publishClaimModeResources(ctx, config); err != nil {
+			return nil, err
+		}
+	} else if err := driver.startPublishing(ctx, config); err != nil {
 		return nil, err
 	}
 

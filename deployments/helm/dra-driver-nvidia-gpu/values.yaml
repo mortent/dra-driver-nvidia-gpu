@@ -81,6 +81,14 @@ resources:
     enabled: true
   computeDomains:
     enabled: true
+    # mode selects how ComputeDomain workloads obtain IMEX channels:
+    #   crd (default): per-workload ComputeDomain CRs.
+    #   claim: cluster-scoped per-clique ResourceSlices ("domain" device)
+    #     backed by static IMEX daemons. Requires
+    #     featureGates.ComputeDomainClaims=true and imex.daemonLifecycle=static.
+    # Changing mode or downgrading the driver binary with active "domain" claims
+    # on nodes is not supported; drain all ComputeDomain workloads first.
+    mode: "crd"
     # additionalNamespaces lists namespaces of earlier driver installs that may
     # still run ComputeDomain daemons, for example after an upgrade into a new
     # namespace. The controller, kubelet plugin and webhook accept daemons and
@@ -149,6 +157,7 @@ resources:
 #   ConsumableShares: false            # Publish consumable capacity and multi-allocation support for devices
 #   ComputeDomainChannelReservations: false # Assign IMEX channels per ComputeDomain ResourceClaimTemplate
 #   ComputeDomainDaemonSet: false      # Static IMEX daemons with imex.daemonLifecycle=static
+#   ComputeDomainClaims: false         # Cluster-scoped per-clique ComputeDomain claims with resources.computeDomains.mode=claim
 featureGates: {}
 
 # Log verbosity for all components. Zero or greater, higher number means higher

@@ -732,11 +732,91 @@ func TestClaimMatchesPreparedClaim(t *testing.T) {
 		Status: claim.Status,
 	}, claim))
 
+	// Controller status writes to claim.Status.Devices must not break matching.
+	withDevices := claim.DeepCopy()
+	withDevices.Status.Devices = []resourceapi.AllocatedDeviceStatus{
+		{
+			Driver: DriverName,
+			Pool:   "pool",
+			Device: "channel-0",
+		},
+	}
+	assert.True(t, claimMatchesPreparedClaim(PreparedClaim{
+		Status: claim.Status,
+	}, withDevices))
+
+	// Another driver's allocations or configs in a multi-driver claim are ignored.
+	withOtherDriver := claim.DeepCopy()
+	withOtherDriver.Status.Allocation.Devices.Results = append(
+		withOtherDriver.Status.Allocation.Devices.Results,
+		allocationResult("gpu-req", "gpu.nvidia.com", "gpu-0", nil),
+	)
+	withOtherDriver.Status.Allocation.Devices.Config = append(
+		withOtherDriver.Status.Allocation.Devices.Config,
+		opaqueConfig(t, resourceapi.AllocationConfigSourceClaim, "gpu.nvidia.com", []string{"gpu-req"}, channelConfig("other")),
+	)
+	assert.True(t, claimMatchesPreparedClaim(PreparedClaim{
+		Status: claim.Status,
+	}, withOtherDriver))
+
 	assert.False(t, claimMatchesPreparedClaim(PreparedClaim{
 		Status: claimStatus([]resourceapi.DeviceRequestAllocationResult{
 			allocationResult("request", DriverName, "daemon-0", nil),
 		}),
 	}, claim))
+
+	withDifferentNodeSelector := claim.DeepCopy()
+	withDifferentNodeSelector.Status.Allocation.NodeSelector = &corev1.NodeSelector{
+		NodeSelectorTerms: []corev1.NodeSelectorTerm{
+			{
+				MatchExpressions: []corev1.NodeSelectorRequirement{
+					{
+						Key:      "nvidia.com/gpu.clique",
+						Operator: corev1.NodeSelectorOpIn,
+						Values:   []string{"clique-a"},
+					},
+				},
+			},
+		},
+	}
+	assert.False(t, claimMatchesPreparedClaim(PreparedClaim{
+		Status: claim.Status,
+	}, withDifferentNodeSelector))
+
+	// A reallocated claim with a new AllocationTimestamp must not match a prior
+	// PrepareAborted entry.
+	ts1 := metav1.NewTime(time.Unix(1000, 0))
+	ts2 := metav1.NewTime(time.Unix(2000, 0))
+	withTS1 := claim.DeepCopy()
+	withTS1.Status.Allocation.AllocationTimestamp = &ts1
+	withTS2 := claim.DeepCopy()
+	withTS2.Status.Allocation.AllocationTimestamp = &ts2
+	assert.False(t, claimMatchesPreparedClaim(PreparedClaim{
+		Status: withTS1.Status,
+	}, withTS2))
+}
+
+func TestPrepareAllowsExpiredPrepareAbortedEntry(t *testing.T) {
+	expired := metav1.NewTime(time.Now().Add(-PrepareAbortedClaimEntryTTL - time.Second))
+	claim := claimWithResults("claim-uid", allocationResult("request", DriverName, "channel-0", nil))
+	checkpoint := checkpointWithClaims(map[string]PreparedClaim{
+		"claim-uid": {
+			CheckpointState: ClaimCheckpointStatePrepareAborted,
+			Status:          claim.Status,
+			Name:            claim.Name,
+			Namespace:       claim.Namespace,
+			AbortedAt:       &expired,
+		},
+	})
+	state := testDeviceState()
+	state.checkpointManager = &fakeCheckpointManager{checkpoint: checkpoint}
+	state.config = &Config{flags: &Flags{nodeName: "test-node"}}
+
+	// Past the PrepareAborted TTL, Prepare must proceed past the aborted guard
+	// instead of rejecting with "claim prepare was already aborted".
+	_, err := state.Prepare(t.Context(), claim)
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), "claim prepare was already aborted")
 }
 
 func TestMarkClaimPrepareAbortedInCheckpointWritesEntry(t *testing.T) {

@@ -99,7 +99,10 @@ type ComputeDomainDaemonSettings struct {
 
 func NewComputeDomainManager(config *Config, getCliqueIDFunc func() (string, error)) (*ComputeDomainManager, error) {
 	factory := nvinformers.NewSharedInformerFactory(config.clientsets.Nvidia, informerResyncPeriod)
-	informer := factory.Resource().V1beta1().ComputeDomains().Informer()
+	var informer cache.SharedIndexInformer
+	if !config.imexConfig.ClaimMode() {
+		informer = factory.Resource().V1beta1().ComputeDomains().Informer()
+	}
 	configFilesRoot := filepath.Join(config.DriverPluginPath(), ComputeDomainDaemonConfigFilesDirName)
 
 	cliqueID, err := getCliqueIDFunc()
@@ -157,11 +160,13 @@ func (m *ComputeDomainManager) Start(ctx context.Context) (rerr error) {
 		}
 	}()
 
-	err := m.informer.AddIndexers(cache.Indexers{
-		"computeDomainUID": uidIndexer[*nvapi.ComputeDomain],
-	})
-	if err != nil {
-		return fmt.Errorf("error adding indexer for UIDs: %w", err)
+	if m.informer != nil {
+		err := m.informer.AddIndexers(cache.Indexers{
+			"computeDomainUID": uidIndexer[*nvapi.ComputeDomain],
+		})
+		if err != nil {
+			return fmt.Errorf("error adding indexer for UIDs: %w", err)
+		}
 	}
 
 	m.waitGroup.Add(1)
@@ -176,7 +181,7 @@ func (m *ComputeDomainManager) Start(ctx context.Context) (rerr error) {
 		m.periodicCleanup(ctx)
 	}()
 
-	if !cache.WaitForCacheSync(ctx.Done(), m.informer.HasSynced) {
+	if m.informer != nil && !cache.WaitForCacheSync(ctx.Done(), m.informer.HasSynced) {
 		return fmt.Errorf("informer cache sync for ComputeDomains failed")
 	}
 	if m.cddsInformer != nil && !cache.WaitForCacheSync(ctx.Done(), m.cddsInformer.HasSynced) {
@@ -671,6 +676,9 @@ func (m *ComputeDomainManager) refreshGPUCliqueID(ctx context.Context) error {
 }
 
 func (m *ComputeDomainManager) GetComputeDomain(ctx context.Context, cdUID string) (*nvapi.ComputeDomain, error) {
+	if m.informer == nil {
+		return nil, nil
+	}
 	cds, err := m.informer.GetIndexer().ByIndex("computeDomainUID", cdUID)
 	if err != nil {
 		return nil, fmt.Errorf("error retrieving ComputeDomain by UID: %w", err)
@@ -695,62 +703,68 @@ func (m *ComputeDomainManager) periodicCleanup(ctx context.Context) {
 	for {
 		select {
 		case <-ticker.C:
-			klog.V(6).Infof("Running periodic cleanup to remove stale ComputeDomain artifacts")
-
-			_, err := os.Stat(m.configFilesRoot)
-			if os.IsNotExist(err) {
-				continue
-			}
-			if err != nil {
-				klog.Errorf("error checking for existence of directory '%s': %v", m.configFilesRoot, err)
-				continue
-			}
-
-			entries, err := os.ReadDir(m.configFilesRoot)
-			if err != nil {
-				klog.Errorf("error reading entries under directory '%s': %v", m.configFilesRoot, err)
-				continue
-			}
-
-			for _, e := range entries {
-				if !e.IsDir() {
-					continue
-				}
-
-				// Convention: per-CD directory with CD UID as basename
-				uid := e.Name()
-				path := filepath.Join(m.configFilesRoot, e.Name())
-
-				computeDomain, err := m.GetComputeDomain(ctx, uid)
-				if err != nil {
-					klog.Errorf("error getting ComputeDomain: %v", err)
-					continue
-				}
-
-				// CD still exists, do not clean up
-				if computeDomain != nil {
-					continue
-				}
-
-				// Nor does the static IMEX daemon's ComputeDomainDaemonSet.
-				cdds, err := m.GetComputeDomainDaemonSet()
-				if err != nil {
-					klog.Errorf("error getting ComputeDomainDaemonSet: %v", err)
-					continue
-				}
-				if cdds != nil && string(cdds.UID) == uid {
-					continue
-				}
-
-				klog.V(1).Infof("Stale directory found for ComputeDomain '%s', running cleanup", uid)
-
-				if err := os.RemoveAll(path); err != nil {
-					klog.Errorf("error removing artifacts directory for ComputeDomain '%s': %v", uid, err)
-					continue
-				}
-			}
+			m.cleanupStaleConfigDirs(ctx)
 		case <-ctx.Done():
 			return
+		}
+	}
+}
+
+func (m *ComputeDomainManager) cleanupStaleConfigDirs(ctx context.Context) {
+	klog.V(6).Infof("Running periodic cleanup to remove stale ComputeDomain artifacts")
+
+	_, err := os.Stat(m.configFilesRoot)
+	if os.IsNotExist(err) {
+		return
+	}
+	if err != nil {
+		klog.Errorf("error checking for existence of directory '%s': %v", m.configFilesRoot, err)
+		return
+	}
+
+	entries, err := os.ReadDir(m.configFilesRoot)
+	if err != nil {
+		klog.Errorf("error reading entries under directory '%s': %v", m.configFilesRoot, err)
+		return
+	}
+
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+
+		// Convention: per-CD directory with CD UID as basename
+		uid := e.Name()
+		path := filepath.Join(m.configFilesRoot, e.Name())
+
+		if m.informer != nil {
+			computeDomain, err := m.GetComputeDomain(ctx, uid)
+			if err != nil {
+				klog.Errorf("error getting ComputeDomain: %v", err)
+				continue
+			}
+
+			// CD still exists, do not clean up
+			if computeDomain != nil {
+				continue
+			}
+		}
+
+		// Nor does the static IMEX daemon's ComputeDomainDaemonSet.
+		cdds, err := m.GetComputeDomainDaemonSet()
+		if err != nil {
+			klog.Errorf("error getting ComputeDomainDaemonSet: %v", err)
+			continue
+		}
+		if cdds != nil && string(cdds.UID) == uid {
+			continue
+		}
+
+		klog.V(1).Infof("Stale directory found for ComputeDomain '%s', running cleanup", uid)
+
+		if err := os.RemoveAll(path); err != nil {
+			klog.Errorf("error removing artifacts directory for ComputeDomain '%s': %v", uid, err)
+			continue
 		}
 	}
 }

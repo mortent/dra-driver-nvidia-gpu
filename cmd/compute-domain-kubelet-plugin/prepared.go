@@ -142,7 +142,7 @@ func (c *PreparedClaim) GetNonAdminDevices() map[string]struct{} {
 		if r.AdminAccess != nil && *r.AdminAccess {
 			continue
 		}
-		requested[r.Device] = struct{}{}
+		requested[deviceRequestKey(r)] = struct{}{}
 	}
 	return requested
 }

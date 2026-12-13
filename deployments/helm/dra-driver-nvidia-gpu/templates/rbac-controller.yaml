@@ -27,7 +27,11 @@ rules:
   verbs: ["get", "list", "watch"]
 - apiGroups: ["resource.k8s.io"]
   resources: ["resourceslices"]
+  {{- if and .Values.resources.computeDomains.enabled (eq (include "dra-driver-nvidia-gpu.computeDomainMode" .) "claim") }}
+  verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  {{- else }}
   verbs: ["get", "list", "watch"]
+  {{- end }}
 - apiGroups: ["resource.k8s.io"]
   resources: ["resourceclaims/status"]
   verbs: ["update"]

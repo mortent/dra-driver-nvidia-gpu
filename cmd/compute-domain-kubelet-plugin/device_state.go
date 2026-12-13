@@ -206,8 +206,14 @@ func (s *DeviceState) Prepare(ctx context.Context, claim *resourceapi.ResourceCl
 		klog.V(2).Infof("Skip prepare: claim already in PrepareCompleted state: %s", ResourceClaimToString(claim))
 		return preparedClaim.PreparedDevices.GetDevices(), nil
 	}
-	if exists && preparedClaim.CheckpointState == ClaimCheckpointStatePrepareAborted && claimMatchesPreparedClaim(preparedClaim, claim) {
+	if exists && preparedClaim.CheckpointState == ClaimCheckpointStatePrepareAborted &&
+		(preparedClaim.AbortedAt == nil || time.Since(preparedClaim.AbortedAt.Time) < PrepareAbortedClaimEntryTTL) &&
+		claimMatchesPreparedClaim(preparedClaim, claim) {
 		return nil, permanentError{fmt.Errorf("stale prepare for claim %s: claim prepare was already aborted", ResourceClaimToString(claim))}
+	}
+
+	if hasDomainDevice(&claim.Status) {
+		return s.prepareDomainClaim(ctx, checkpoint, claim)
 	}
 
 	// The preflight reads only the claim and state fixed for this process, so a
@@ -353,7 +359,45 @@ func (s *DeviceState) Unprepare(ctx context.Context, claimRef kubeletplugin.Name
 }
 
 func claimMatchesPreparedClaim(pc PreparedClaim, claim *resourceapi.ResourceClaim) bool {
-	return apiequality.Semantic.DeepEqual(pc.Status, claim.Status)
+	return driverAllocationMatches(pc.Status.Allocation, claim.Status.Allocation)
+}
+
+// driverAllocationMatches compares only the parts of Allocation owned by this
+// driver (AllocationTimestamp, NodeSelector, Results, and Opaque Configs),
+// ignoring mutations to claim.Status.Devices (such as controller
+// ChannelAdmitted writes) and other drivers' allocations in multi-driver claims.
+func driverAllocationMatches(a, b *resourceapi.AllocationResult) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	if !apiequality.Semantic.DeepEqual(a.AllocationTimestamp, b.AllocationTimestamp) {
+		return false
+	}
+	if !apiequality.Semantic.DeepEqual(a.NodeSelector, b.NodeSelector) {
+		return false
+	}
+	return apiequality.Semantic.DeepEqual(driverAllocationResults(a), driverAllocationResults(b)) &&
+		apiequality.Semantic.DeepEqual(driverAllocationConfigs(a), driverAllocationConfigs(b))
+}
+
+func driverAllocationResults(alloc *resourceapi.AllocationResult) []resourceapi.DeviceRequestAllocationResult {
+	var results []resourceapi.DeviceRequestAllocationResult
+	for _, r := range alloc.Devices.Results {
+		if r.Driver == DriverName {
+			results = append(results, r)
+		}
+	}
+	return results
+}
+
+func driverAllocationConfigs(alloc *resourceapi.AllocationResult) []resourceapi.DeviceAllocationConfiguration {
+	var configs []resourceapi.DeviceAllocationConfiguration
+	for _, c := range alloc.Devices.Config {
+		if c.Opaque != nil && c.Opaque.Driver == DriverName {
+			configs = append(configs, c)
+		}
+	}
+	return configs
 }
 
 func (s *DeviceState) createCheckpoint(cp *Checkpoint) error {
@@ -586,7 +630,7 @@ func (s *DeviceState) applyPreparePlan(ctx context.Context, claim *resourceapi.R
 			if d := s.cdi.GetStandardDevice(s.allocatable[result.Device]); d != "" {
 				cdiDevices = append(cdiDevices, d)
 			}
-			if d := s.cdi.GetClaimDevice(string(claim.UID), s.allocatable[result.Device], preparedDeviceGroupConfigState[c].containerEdits); d != "" {
+			if d := s.cdi.GetClaimDevice(string(claim.UID), result.Device, preparedDeviceGroupConfigState[c].containerEdits); d != "" {
 				cdiDevices = append(cdiDevices, d)
 			}
 
@@ -595,6 +639,7 @@ func (s *DeviceState) applyPreparePlan(ctx context.Context, claim *resourceapi.R
 				PoolName:     result.Pool,
 				DeviceName:   result.Device,
 				CDIDeviceIDs: cdiDevices,
+				ShareID:      result.ShareID,
 			}
 
 			var preparedDevice PreparedDevice
@@ -625,6 +670,10 @@ func (s *DeviceState) applyPreparePlan(ctx context.Context, claim *resourceapi.R
 }
 
 func (s *DeviceState) unprepareDevices(ctx context.Context, claimUID string, cs *resourceapi.ResourceClaimStatus, checkpoint *Checkpoint) error {
+	if hasDomainDevice(cs) {
+		return s.unprepareDomainClaim(ctx, claimUID, cs, checkpoint)
+	}
+
 	// Generate a mapping of each OpaqueDeviceConfigs to the Device.Results it
 	// applies to. Non-strict decoding: do not error out on unknown fields (data
 	// source is checkpointed JSON written by potentially newer versions of this
@@ -1176,7 +1225,7 @@ func (s *DeviceState) requestedNonAdminDevices(claim *resourceapi.ResourceClaim)
 		if r.AdminAccess != nil && *r.AdminAccess {
 			continue
 		}
-		requested[r.Device] = struct{}{}
+		requested[deviceRequestKey(r)] = struct{}{}
 	}
 	return requested
 }
