@@ -237,17 +237,42 @@ true
 {{- end -}}
 
 {{/*
-Validates resources.computeDomains.imex.daemonLifecycle, and the deprecated
-imex.mode, against the feature gates that unlock them, so `helm install`/`helm
-template` fails fast with a clear message instead of the controller/kubelet-plugin
-pods crash-looping on an invalid value. The deprecated imex.isolation is
-ignored. Produces no output on success.
+Resolves resources.computeDomains.mode, defaulting to "crd".
+*/}}
+{{- define "dra-driver-nvidia-gpu.computeDomainMode" -}}
+{{- $cd := .Values.resources.computeDomains | default dict -}}
+{{- dig "mode" "crd" $cd | default "crd" | toString -}}
+{{- end -}}
+
+{{/*
+Validates resources.computeDomains.mode, resources.computeDomains.imex.daemonLifecycle,
+and the deprecated imex.mode against the feature gates that unlock them, so
+`helm install`/`helm template` fails fast with a clear message instead of the
+controller/kubelet-plugin pods crash-looping on an invalid value. The deprecated
+imex.isolation is ignored in crd mode and rejected in claim mode. Produces no
+output on success.
 */}}
 {{- define "dra-driver-nvidia-gpu.validateIMEXConfig" -}}
 {{- $imex := .Values.resources.computeDomains.imex | default dict -}}
+{{- $cdMode := include "dra-driver-nvidia-gpu.computeDomainMode" . -}}
 {{- $mode := dig "mode" "" $imex | default "" | toString -}}
+{{- $isolation := dig "isolation" "" $imex | default "" | toString -}}
 {{- $lifecycle := include "dra-driver-nvidia-gpu.imexDaemonLifecycle" . -}}
 {{- $gates := .Values.featureGates | default dict -}}
+{{- if not (has $cdMode (list "crd" "claim")) -}}
+  {{- fail (printf "unknown resources.computeDomains.mode %q: must be \"crd\" or \"claim\"" $cdMode) -}}
+{{- end -}}
+{{- if eq $cdMode "claim" -}}
+  {{- if not (dig "ComputeDomainClaims" false $gates) -}}
+    {{- fail "resources.computeDomains.mode=claim requires featureGates.ComputeDomainClaims=true" -}}
+  {{- end -}}
+  {{- if ne $lifecycle "static" -}}
+    {{- fail (printf "resources.computeDomains.mode=claim requires resources.computeDomains.imex.daemonLifecycle=static, got %q" $lifecycle) -}}
+  {{- end -}}
+  {{- if or $mode $isolation -}}
+    {{- fail "resources.computeDomains.mode=claim does not support deprecated resources.computeDomains.imex.mode or imex.isolation" -}}
+  {{- end -}}
+{{- end -}}
 {{- if not (has $mode (list "" "driverManaged" "hostManaged")) -}}
   {{- fail (printf "unknown resources.computeDomains.imex.mode %q: must be \"driverManaged\" or \"hostManaged\", or use imex.daemonLifecycle instead" $mode) -}}
 {{- end -}}

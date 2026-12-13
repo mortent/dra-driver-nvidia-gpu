@@ -20,6 +20,7 @@ import (
 	resourcev1 "k8s.io/api/resource/v1"
 
 	"sigs.k8s.io/dra-driver-nvidia-gpu/internal/resourceclaimutils"
+	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/imex"
 )
 
 const (
@@ -30,4 +31,15 @@ const (
 
 func ResourceClaimToString(rc *resourcev1.ResourceClaim) string {
 	return resourceclaimutils.ToString(rc)
+}
+
+// deviceRequestKey returns the overlap-detection key for a non-admin device
+// allocation result. Shared multi-allocatable devices ("domain" and "channel")
+// include ShareID when present so distinct shares of the same device do not
+// collide across concurrent claims on a node.
+func deviceRequestKey(r resourcev1.DeviceRequestAllocationResult) string {
+	if (r.Device == imex.DomainDeviceName || r.Device == imex.ChannelDeviceName) && r.ShareID != nil && *r.ShareID != "" {
+		return r.Device + "/" + string(*r.ShareID)
+	}
+	return r.Device
 }

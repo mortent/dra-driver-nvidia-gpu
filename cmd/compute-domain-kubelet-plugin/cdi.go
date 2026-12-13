@@ -274,11 +274,11 @@ func (cdi *CDIHandler) GetStandardDevice(device *AllocatableDevice) string {
 	return cdiparser.QualifiedName(cdiVendor, cdiDeviceClass, "all")
 }
 
-func (cdi *CDIHandler) GetClaimDevice(claimUID string, device *AllocatableDevice, containerEdits *cdiapi.ContainerEdits) string {
+func (cdi *CDIHandler) GetClaimDevice(claimUID string, deviceName string, containerEdits *cdiapi.ContainerEdits) string {
 	if containerEdits == nil {
 		return ""
 	}
-	return cdiparser.QualifiedName(cdi.vendor, cdi.claimClass, claimDeviceName(claimUID, device.CanonicalName()))
+	return cdiparser.QualifiedName(cdi.vendor, cdi.claimClass, claimDeviceName(claimUID, deviceName))
 }
 
 // claimDeviceName names the CDI device of an allocated device in a claim
