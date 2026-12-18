@@ -16,8 +16,32 @@ limitations under the License.
 
 package imex
 
+import (
+	"fmt"
+
+	"k8s.io/apimachinery/pkg/runtime"
+)
+
 const (
 	// DomainDeviceName is the single device published in each cluster-scoped
 	// per-clique ResourceSlice in compute-domain claim mode.
 	DomainDeviceName = "domain"
 )
+
+// DecodeDomainChannelAllocation strictly decodes a domain claim's channel
+// allocation from device status data. Unlike DecodeChannelAllocation, it
+// requires a channel in [1, MaxChannels) (forbidding legacy shared channel 0
+// and omitted channel fields) and a non-empty IMEXDomain.
+func DecodeDomainChannelAllocation(data *runtime.RawExtension) (*ChannelAllocation, error) {
+	a, err := DecodeChannelAllocation(data)
+	if err != nil || a == nil {
+		return nil, err
+	}
+	if a.Channel < 1 {
+		return nil, fmt.Errorf("domain channel %d out of range [1, %d)", a.Channel, MaxChannels)
+	}
+	if a.IMEXDomain == "" {
+		return nil, fmt.Errorf("domain channel allocation is missing required imexDomain field")
+	}
+	return a, nil
+}

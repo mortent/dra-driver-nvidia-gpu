@@ -19,9 +19,15 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
+	"strings"
 
 	resourceapi "k8s.io/api/resource/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/klog/v2"
 
 	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/flags"
@@ -100,8 +106,8 @@ func NewController(config *Config) *Controller {
 }
 
 // Run starts the controller's main loop and manages the lifecycle of its components.
-// It initializes the work queue, starts the ComputeDomain manager, and handles
-// graceful shutdown when the context is cancelled.
+// It initializes the work queue, starts the managers for the configured compute-domain
+// mode, and handles graceful shutdown when the context is cancelled.
 func (c *Controller) Run(ctx context.Context) error {
 	workQueue := workqueue.New(workqueue.DefaultControllerRateLimiter())
 
@@ -123,6 +129,43 @@ func (c *Controller) Run(ctx context.Context) error {
 		cdDaemonPriorityClassName: c.config.cdDaemonPriorityClassName,
 	}
 
+	if managerConfig.imexConfig.ClaimMode() {
+		return c.runClaimMode(ctx, managerConfig)
+	}
+	return c.runCRDMode(ctx, managerConfig)
+}
+
+type controllerComponent struct {
+	name string
+	mgr  interface {
+		Start(context.Context) error
+		Stop() error
+	}
+}
+
+func startComponents(ctx context.Context, components []controllerComponent) (func() error, error) {
+	var started []controllerComponent
+	stop := func() error {
+		var err error
+		for _, comp := range slices.Backward(started) {
+			if stopErr := comp.mgr.Stop(); stopErr != nil {
+				err = errors.Join(err, fmt.Errorf("error stopping %s: %w", comp.name, stopErr))
+			}
+		}
+		return err
+	}
+
+	for _, comp := range components {
+		if err := comp.mgr.Start(ctx); err != nil {
+			return nil, errors.Join(fmt.Errorf("error starting %s: %w", comp.name, err), stop())
+		}
+		started = append(started, comp)
+	}
+
+	return stop, nil
+}
+
+func (c *Controller) runCRDMode(ctx context.Context, managerConfig *ManagerConfig) error {
 	claimAdmission, err := claimAdmissionSupported(c.config.clientsets.Core)
 	if err != nil {
 		return err
@@ -135,33 +178,114 @@ func (c *Controller) Run(ctx context.Context) error {
 	// TODO: log full, nested cliFlags structure.
 	klog.Infof("controller manager config: %+v", managerConfig)
 
-	cdManager := NewComputeDomainManager(managerConfig)
+	// Warn if leftover claim-mode ResourceSlices exist. CRD mode does not
+	// reconcile or clean them up.
+	if claimAdmission {
+		warnLeftoverDomainSlices(ctx, managerConfig)
+	}
 
-	if err := cdManager.Start(ctx); err != nil {
-		return fmt.Errorf("error starting ComputeDomain manager: %w", err)
+	cdManager := NewComputeDomainManager(managerConfig)
+	components := []controllerComponent{
+		{"ComputeDomain manager", cdManager},
 	}
 
 	// Static IMEX daemons are shared by all ComputeDomains.
-	var cddsManager *ComputeDomainDaemonSetManager
 	if !managerConfig.imexConfig.StaticDaemon() {
 		reportStaticDaemonsDisabled(ctx, managerConfig)
 	} else {
-		cddsManager = NewComputeDomainDaemonSetManager(managerConfig, cdManager.claimAdmissionManager.channelClaimNodes)
-		if err := cddsManager.Start(ctx); err != nil {
-			return fmt.Errorf("error starting ComputeDomainDaemonSet manager: %w", err)
+		components = append(components, controllerComponent{
+			"ComputeDomainDaemonSet manager",
+			NewComputeDomainDaemonSetManager(managerConfig, cdManager.claimAdmissionManager.channelClaimNodes),
+		})
+	}
+
+	stop, err := startComponents(ctx, components)
+	if err != nil {
+		return err
+	}
+	managerConfig.workQueue.Run(ctx)
+	return stop()
+}
+
+func (c *Controller) runClaimMode(ctx context.Context, managerConfig *ManagerConfig) error {
+	if err := checkClaimModeAPIResources(c.config.clientsets.Core); err != nil {
+		return err
+	}
+	managerConfig.claimAdmission = true
+
+	klog.Infof("controller manager config (claim mode): %+v", managerConfig)
+
+	warnLeftoverComputeDomains(ctx, managerConfig)
+
+	claimManager := NewDomainClaimManager(managerConfig)
+	components := []controllerComponent{
+		{"DomainSliceManager", NewDomainSliceManager(managerConfig)},
+		{"DomainClaimManager", claimManager},
+		{"ComputeDomainDaemonSet manager", NewComputeDomainDaemonSetManager(managerConfig, claimManager.activeNodes)},
+	}
+
+	stop, err := startComponents(ctx, components)
+	if err != nil {
+		return err
+	}
+	managerConfig.workQueue.Run(ctx)
+	return stop()
+}
+
+func checkClaimModeAPIResources(clientset kubernetes.Interface) error {
+	gv := resourceapi.SchemeGroupVersion.String()
+	for _, resource := range []string{"resourceclaims", "resourceslices"} {
+		served, err := servesResource(clientset, gv, resource)
+		if err != nil {
+			return fmt.Errorf("error discovering %s %s: %w", gv, resource, err)
+		}
+		if !served {
+			return fmt.Errorf("compute-domain mode %q requires the cluster to serve %s %s", imex.ComputeDomainModeClaim, gv, resource)
 		}
 	}
-
-	workQueue.Run(ctx)
-
-	if cddsManager != nil {
-		if err := cddsManager.Stop(); err != nil {
-			return fmt.Errorf("error stopping ComputeDomainDaemonSet manager: %w", err)
-		}
-	}
-	if err := cdManager.Stop(); err != nil {
-		return fmt.Errorf("error stopping ComputeDomain manager: %w", err)
-	}
-
 	return nil
+}
+
+func warnLeftoverComputeDomains(ctx context.Context, config *ManagerConfig) {
+	if config.clientsets.Nvidia == nil {
+		return
+	}
+	list, err := config.clientsets.Nvidia.ResourceV1beta1().ComputeDomains(metav1.NamespaceAll).List(ctx, metav1.ListOptions{Limit: 1})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return
+		}
+		klog.Warningf("Unable to check for leftover ComputeDomain CRs on claim-mode startup: %v", err)
+		return
+	}
+	if len(list.Items) > 0 {
+		klog.Warningf("Found existing ComputeDomain CRs while starting in mode=%q; ComputeDomain CRs are not reconciled in claim mode, drain and delete them before switching modes",
+			imex.ComputeDomainModeClaim)
+	}
+}
+
+func warnLeftoverDomainSlices(ctx context.Context, config *ManagerConfig) {
+	if config.clientsets.Core == nil {
+		return
+	}
+	list, err := config.clientsets.Core.ResourceV1().ResourceSlices().List(ctx, metav1.ListOptions{
+		FieldSelector: fmt.Sprintf("spec.driver=%s,spec.nodeName=", config.driverName),
+	})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return
+		}
+		klog.Warningf("Unable to check for leftover %s* ResourceSlices on crd-mode startup: %v", domainPoolPrefix, err)
+		return
+	}
+	var leftover int
+	for _, slice := range list.Items {
+		if strings.HasPrefix(slice.Spec.Pool.Name, domainPoolPrefix) {
+			leftover++
+		}
+	}
+	if leftover > 0 {
+		klog.Warningf("Found %d leftover cluster-scoped %s* ResourceSlice(s) while starting in mode=%q; delete them after draining claim-mode workloads",
+			leftover, domainPoolPrefix, imex.ComputeDomainModeCRD)
+	}
 }
