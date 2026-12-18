@@ -976,6 +976,9 @@ k8s.io/component-base/metrics/prometheus/version
 k8s.io/component-base/metrics/prometheus/workqueue
 k8s.io/component-base/metrics/prometheusextension
 k8s.io/component-base/version
+# k8s.io/component-helpers v0.37.0
+## explicit; go 1.26.0
+k8s.io/component-helpers/scheduling/corev1/nodeaffinity
 # k8s.io/dynamic-resource-allocation v0.37.0
 ## explicit; go 1.26.0
 k8s.io/dynamic-resource-allocation/api/metadata
