@@ -23,6 +23,7 @@ import (
 
 	resourceapi "k8s.io/api/resource/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/tools/cache"
 	draclient "k8s.io/dynamic-resource-allocation/client"
@@ -70,10 +71,11 @@ func admitChannel(t *testing.T, claim *resourceapi.ResourceClaim, result resourc
 	data, err := imex.ChannelAllocation{Channel: channel, IMEXDomain: "clique-a"}.Encode()
 	require.NoError(t, err)
 	claim.Status.Devices = append(claim.Status.Devices, resourceapi.AllocatedDeviceStatus{
-		Driver: result.Driver,
-		Pool:   result.Pool,
-		Device: result.Device,
-		Data:   data,
+		Driver:  result.Driver,
+		Pool:    result.Pool,
+		Device:  result.Device,
+		ShareID: (*string)(result.ShareID),
+		Data:    data,
 	})
 }
 
@@ -380,6 +382,7 @@ func TestPrepareDevicesRecordsChannel(t *testing.T) {
 	state.cdi.vendor = "k8s.compute-domain.nvidia.com"
 	state.cdi.claimClass = "claim"
 	result := allocationResult("channel", DriverName, imex.ChannelDeviceName, nil)
+	result.ShareID = ptr.To(types.UID("share-1"))
 	claim := claimWithResults("claim-uid", result)
 	claim.Status.Allocation.Devices.Config = []resourceapi.DeviceAllocationConfiguration{
 		opaqueConfig(t, resourceapi.AllocationConfigSourceClaim, DriverName, []string{"channel"}, channelConfig("cd-a")),
@@ -396,6 +399,7 @@ func TestPrepareDevicesRecordsChannel(t *testing.T) {
 	channel := prepared[0].Devices[0].Channel
 	assert.Equal(t, 1, channel.Info.ID)
 	assert.Equal(t, imex.ChannelDeviceName, channel.Device.DeviceName)
+	assert.Equal(t, result.ShareID, channel.Device.ShareID)
 	assert.Equal(t, sharedChannelID, state.allocatable[imex.ChannelDeviceName].Channel.ID, "the shared device is not changed")
 }
 

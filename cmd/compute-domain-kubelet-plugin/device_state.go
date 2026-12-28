@@ -230,7 +230,9 @@ func (s *DeviceState) Prepare(ctx context.Context, claim *resourceapi.ResourceCl
 		klog.V(2).Infof("Skip prepare: claim already in PrepareCompleted state: %s", ResourceClaimToString(claim))
 		return preparedClaim.PreparedDevices.GetDevices(), nil
 	}
-	if exists && preparedClaim.CheckpointState == ClaimCheckpointStatePrepareAborted && claimMatchesPreparedClaim(preparedClaim, claim) {
+	if exists && preparedClaim.CheckpointState == ClaimCheckpointStatePrepareAborted &&
+		!isPrepareAbortedExpired(preparedClaim, time.Now(), PrepareAbortedClaimEntryTTL) &&
+		claimMatchesPreparedClaim(preparedClaim, claim) {
 		return nil, permanentError{fmt.Errorf("stale prepare for claim %s: claim prepare was already aborted", ResourceClaimToString(claim))}
 	}
 
@@ -376,8 +378,12 @@ func (s *DeviceState) Unprepare(ctx context.Context, claimRef kubeletplugin.Name
 	return nil
 }
 
+// Status.Devices is ignored because controllers and drivers update it
+// asynchronously (for example writing ChannelAdmitted). Status.ReservedFor
+// is compared so a replacement pod reusing the claim is not rejected as stale.
 func claimMatchesPreparedClaim(pc PreparedClaim, claim *resourceapi.ResourceClaim) bool {
-	return apiequality.Semantic.DeepEqual(pc.Status, claim.Status)
+	return apiequality.Semantic.DeepEqual(pc.Status.Allocation, claim.Status.Allocation) &&
+		apiequality.Semantic.DeepEqual(pc.Status.ReservedFor, claim.Status.ReservedFor)
 }
 
 func (s *DeviceState) createCheckpoint(cp *Checkpoint) error {
@@ -516,6 +522,10 @@ func (s *DeviceState) deleteExpiredPrepareAbortedClaimsFromCheckpoint(now time.T
 	return len(expired), nil
 }
 
+func isPrepareAbortedExpired(pc PreparedClaim, now time.Time, ttl time.Duration) bool {
+	return pc.AbortedAt == nil || now.Sub(pc.AbortedAt.Time) >= ttl
+}
+
 func expiredPrepareAbortedClaimEntries(cp *Checkpoint, now time.Time, ttl time.Duration) []string {
 	var expired []string
 	if cp == nil || cp.V3 == nil {
@@ -525,7 +535,7 @@ func expiredPrepareAbortedClaimEntries(cp *Checkpoint, now time.Time, ttl time.D
 		if claim.CheckpointState != ClaimCheckpointStatePrepareAborted {
 			continue
 		}
-		if claim.AbortedAt == nil || now.Sub(claim.AbortedAt.Time) >= ttl {
+		if isPrepareAbortedExpired(claim, now, ttl) {
 			expired = append(expired, uid)
 		}
 	}
@@ -629,6 +639,7 @@ func (s *DeviceState) applyPreparePlan(ctx context.Context, claim *resourceapi.R
 				PoolName:     result.Pool,
 				DeviceName:   result.Device,
 				CDIDeviceIDs: cdiDevices,
+				ShareID:      result.ShareID,
 			}
 
 			var preparedDevice PreparedDevice

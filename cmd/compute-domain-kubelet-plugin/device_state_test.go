@@ -704,43 +704,98 @@ func TestPrepareReturnsCheckpointedDevicesForCompletedClaim(t *testing.T) {
 	assert.Equal(t, []kubeletplugin.Device{kubeletplugin.Device(expectedDevice)}, got)
 }
 
-func TestPrepareRejectsMatchingPrepareAbortedEntry(t *testing.T) {
+func TestPrepareWithPrepareAbortedEntry(t *testing.T) {
 	now := metav1.Now()
-	claim := claimWithResults("claim-uid", allocationResult("request", DriverName, "channel-0", nil))
-	checkpoint := checkpointWithClaims(map[string]PreparedClaim{
-		"claim-uid": {
-			CheckpointState: ClaimCheckpointStatePrepareAborted,
-			Status:          claim.Status,
-			Name:            claim.Name,
-			Namespace:       claim.Namespace,
-			AbortedAt:       &now,
+	expired := metav1.NewTime(time.Now().Add(-PrepareAbortedClaimEntryTTL - time.Second))
+
+	tests := map[string]struct {
+		abortedAt *metav1.Time
+		wantErr   string
+	}{
+		"fresh AbortedAt rejects stale prepare": {
+			abortedAt: &now,
+			wantErr:   "claim prepare was already aborted",
 		},
-	})
-	state := &DeviceState{
-		checkpointManager: &fakeCheckpointManager{checkpoint: checkpoint},
+		"expired AbortedAt proceeds to preflight": {
+			abortedAt: &expired,
+			wantErr:   "prepare preflight failed",
+		},
+		"nil AbortedAt proceeds to preflight": {
+			abortedAt: nil,
+			wantErr:   "prepare preflight failed",
+		},
 	}
 
-	got, err := state.Prepare(context.Background(), claim)
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			claim := claimWithResults("claim-uid", allocationResult("request", DriverName, "channel-0", nil))
+			checkpoint := checkpointWithClaims(map[string]PreparedClaim{
+				"claim-uid": {
+					CheckpointState: ClaimCheckpointStatePrepareAborted,
+					Status:          claim.Status,
+					Name:            claim.Name,
+					Namespace:       claim.Namespace,
+					AbortedAt:       tc.abortedAt,
+				},
+			})
+			state := testDeviceState()
+			state.checkpointManager = &fakeCheckpointManager{checkpoint: checkpoint}
+			state.config = &Config{flags: &Flags{nodeName: "test-node"}}
 
-	require.Error(t, err)
-	assert.True(t, isPermanentError(err))
-	assert.Contains(t, err.Error(), "claim prepare was already aborted")
-	assert.Nil(t, got)
-	assert.Equal(t, ClaimCheckpointStatePrepareAborted, requireFakeCheckpointManager(t, state).checkpoint.V3.PreparedClaims["claim-uid"].CheckpointState)
+			got, err := state.Prepare(t.Context(), claim)
+
+			require.ErrorContains(t, err, tc.wantErr)
+			assert.True(t, isPermanentError(err))
+			assert.Nil(t, got)
+			assert.Equal(t, ClaimCheckpointStatePrepareAborted, requireFakeCheckpointManager(t, state).checkpoint.V3.PreparedClaims["claim-uid"].CheckpointState)
+		})
+	}
 }
 
 func TestClaimMatchesPreparedClaim(t *testing.T) {
-	claim := claimWithResults("claim-uid", allocationResult("request", DriverName, "channel-0", nil))
+	base := claimWithResults("claim-uid", allocationResult("request", DriverName, "channel-0", nil))
+	base.Status.ReservedFor = []resourceapi.ResourceClaimConsumerReference{
+		{Resource: "pods", Name: "pod-1", UID: "pod-uid-1"},
+	}
 
-	assert.True(t, claimMatchesPreparedClaim(PreparedClaim{
-		Status: claim.Status,
-	}, claim))
+	tests := map[string]struct {
+		mutate    func(*resourceapi.ResourceClaim)
+		wantMatch bool
+	}{
+		"identical": {
+			wantMatch: true,
+		},
+		"Status.Devices changed": {
+			mutate: func(c *resourceapi.ResourceClaim) {
+				c.Status.Devices = []resourceapi.AllocatedDeviceStatus{{Driver: DriverName, Pool: "pool", Device: "channel-0"}}
+			},
+			wantMatch: true,
+		},
+		"ReservedFor changed": {
+			mutate: func(c *resourceapi.ResourceClaim) {
+				c.Status.ReservedFor = []resourceapi.ResourceClaimConsumerReference{
+					{Resource: "pods", Name: "pod-2", UID: "pod-uid-2"},
+				}
+			},
+			wantMatch: false,
+		},
+		"different device": {
+			mutate: func(c *resourceapi.ResourceClaim) {
+				c.Status.Allocation.Devices.Results[0].Device = "daemon-0"
+			},
+			wantMatch: false,
+		},
+	}
 
-	assert.False(t, claimMatchesPreparedClaim(PreparedClaim{
-		Status: claimStatus([]resourceapi.DeviceRequestAllocationResult{
-			allocationResult("request", DriverName, "daemon-0", nil),
-		}),
-	}, claim))
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			claim := base.DeepCopy()
+			if tc.mutate != nil {
+				tc.mutate(claim)
+			}
+			assert.Equal(t, tc.wantMatch, claimMatchesPreparedClaim(PreparedClaim{Status: base.Status}, claim))
+		})
+	}
 }
 
 func TestMarkClaimPrepareAbortedInCheckpointWritesEntry(t *testing.T) {
