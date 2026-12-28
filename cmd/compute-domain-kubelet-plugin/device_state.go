@@ -230,7 +230,9 @@ func (s *DeviceState) Prepare(ctx context.Context, claim *resourceapi.ResourceCl
 		klog.V(2).Infof("Skip prepare: claim already in PrepareCompleted state: %s", ResourceClaimToString(claim))
 		return preparedClaim.PreparedDevices.GetDevices(), nil
 	}
-	if exists && preparedClaim.CheckpointState == ClaimCheckpointStatePrepareAborted && claimMatchesPreparedClaim(preparedClaim, claim) {
+	if exists && preparedClaim.CheckpointState == ClaimCheckpointStatePrepareAborted &&
+		!isPrepareAbortedExpired(preparedClaim, time.Now(), PrepareAbortedClaimEntryTTL) &&
+		claimMatchesPreparedClaim(preparedClaim, claim) {
 		return nil, permanentError{fmt.Errorf("stale prepare for claim %s: claim prepare was already aborted", ResourceClaimToString(claim))}
 	}
 
@@ -377,7 +379,46 @@ func (s *DeviceState) Unprepare(ctx context.Context, claimRef kubeletplugin.Name
 }
 
 func claimMatchesPreparedClaim(pc PreparedClaim, claim *resourceapi.ResourceClaim) bool {
-	return apiequality.Semantic.DeepEqual(pc.Status, claim.Status)
+	return driverAllocationMatches(pc.Status.Allocation, claim.Status.Allocation)
+}
+
+// driverAllocationMatches compares only the parts of Allocation owned by this
+// driver (AllocationTimestamp, NodeSelector, Results, and Opaque Configs),
+// ignoring mutations to claim.Status.Devices (such as controller
+// ChannelAdmitted writes), claim.Status.ReservedFor, and other drivers'
+// allocations in multi-driver claims.
+func driverAllocationMatches(a, b *resourceapi.AllocationResult) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	if !apiequality.Semantic.DeepEqual(a.AllocationTimestamp, b.AllocationTimestamp) {
+		return false
+	}
+	if !apiequality.Semantic.DeepEqual(a.NodeSelector, b.NodeSelector) {
+		return false
+	}
+	return apiequality.Semantic.DeepEqual(driverAllocationResults(a), driverAllocationResults(b)) &&
+		apiequality.Semantic.DeepEqual(driverAllocationConfigs(a), driverAllocationConfigs(b))
+}
+
+func driverAllocationResults(alloc *resourceapi.AllocationResult) []resourceapi.DeviceRequestAllocationResult {
+	var results []resourceapi.DeviceRequestAllocationResult
+	for _, r := range alloc.Devices.Results {
+		if r.Driver == DriverName {
+			results = append(results, r)
+		}
+	}
+	return results
+}
+
+func driverAllocationConfigs(alloc *resourceapi.AllocationResult) []resourceapi.DeviceAllocationConfiguration {
+	var configs []resourceapi.DeviceAllocationConfiguration
+	for _, c := range alloc.Devices.Config {
+		if c.Opaque != nil && c.Opaque.Driver == DriverName {
+			configs = append(configs, c)
+		}
+	}
+	return configs
 }
 
 func (s *DeviceState) createCheckpoint(cp *Checkpoint) error {
@@ -516,6 +557,10 @@ func (s *DeviceState) deleteExpiredPrepareAbortedClaimsFromCheckpoint(now time.T
 	return len(expired), nil
 }
 
+func isPrepareAbortedExpired(pc PreparedClaim, now time.Time, ttl time.Duration) bool {
+	return pc.AbortedAt == nil || now.Sub(pc.AbortedAt.Time) >= ttl
+}
+
 func expiredPrepareAbortedClaimEntries(cp *Checkpoint, now time.Time, ttl time.Duration) []string {
 	var expired []string
 	if cp == nil || cp.V3 == nil {
@@ -525,7 +570,7 @@ func expiredPrepareAbortedClaimEntries(cp *Checkpoint, now time.Time, ttl time.D
 		if claim.CheckpointState != ClaimCheckpointStatePrepareAborted {
 			continue
 		}
-		if claim.AbortedAt == nil || now.Sub(claim.AbortedAt.Time) >= ttl {
+		if isPrepareAbortedExpired(claim, now, ttl) {
 			expired = append(expired, uid)
 		}
 	}
@@ -629,6 +674,7 @@ func (s *DeviceState) applyPreparePlan(ctx context.Context, claim *resourceapi.R
 				PoolName:     result.Pool,
 				DeviceName:   result.Device,
 				CDIDeviceIDs: cdiDevices,
+				ShareID:      result.ShareID,
 			}
 
 			var preparedDevice PreparedDevice
@@ -1210,7 +1256,7 @@ func (s *DeviceState) requestedNonAdminDevices(claim *resourceapi.ResourceClaim)
 		if r.AdminAccess != nil && *r.AdminAccess {
 			continue
 		}
-		requested[r.Device] = struct{}{}
+		requested[deviceRequestKey(r)] = struct{}{}
 	}
 	return requested
 }

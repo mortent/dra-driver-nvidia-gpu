@@ -575,6 +575,37 @@ func TestValidateNoOverlappingPreparedDevices(t *testing.T) {
 			}),
 			claim: claimWithResults("incoming-uid", allocationResult("request", DriverName, "channel-0", nil)),
 		},
+		{
+			name: "allows distinct ShareIDs for shared device",
+			checkpoint: checkpointWithClaims(map[string]PreparedClaim{
+				"existing-uid": preparedClaim(ClaimCheckpointStatePrepareCompleted, func() resourceapi.DeviceRequestAllocationResult {
+					r := allocationResult("request", DriverName, imex.ChannelDeviceName, nil)
+					r.ShareID = ptr.To(types.UID("share-1"))
+					return r
+				}()),
+			}),
+			claim: claimWithResults("incoming-uid", func() resourceapi.DeviceRequestAllocationResult {
+				r := allocationResult("request", DriverName, imex.ChannelDeviceName, nil)
+				r.ShareID = ptr.To(types.UID("share-2"))
+				return r
+			}()),
+		},
+		{
+			name: "rejects identical ShareID across different claims",
+			checkpoint: checkpointWithClaims(map[string]PreparedClaim{
+				"existing-uid": preparedClaim(ClaimCheckpointStatePrepareCompleted, func() resourceapi.DeviceRequestAllocationResult {
+					r := allocationResult("request", DriverName, imex.ChannelDeviceName, nil)
+					r.ShareID = ptr.To(types.UID("share-1"))
+					return r
+				}()),
+			}),
+			claim: claimWithResults("incoming-uid", func() resourceapi.DeviceRequestAllocationResult {
+				r := allocationResult("request", DriverName, imex.ChannelDeviceName, nil)
+				r.ShareID = ptr.To(types.UID("share-1"))
+				return r
+			}()),
+			wantErr: "requested device channel/share-1 is already allocated to different claim existing-uid",
+		},
 	}
 
 	for _, tc := range tests {
@@ -730,17 +761,153 @@ func TestPrepareRejectsMatchingPrepareAbortedEntry(t *testing.T) {
 }
 
 func TestClaimMatchesPreparedClaim(t *testing.T) {
-	claim := claimWithResults("claim-uid", allocationResult("request", DriverName, "channel-0", nil))
+	base := claimWithResults("claim-uid", allocationResult("request", DriverName, "channel-0", nil))
+	base.Status.Allocation.Devices.Config = []resourceapi.DeviceAllocationConfiguration{
+		opaqueConfig(t, resourceapi.AllocationConfigSourceClaim, DriverName, []string{"request"}, channelConfig("domain-1")),
+	}
+	ts1 := metav1.NewTime(time.Unix(1000, 0))
+	ts2 := metav1.NewTime(time.Unix(2000, 0))
 
-	assert.True(t, claimMatchesPreparedClaim(PreparedClaim{
-		Status: claim.Status,
-	}, claim))
+	tests := map[string]struct {
+		pc        PreparedClaim
+		claim     func() *resourceapi.ResourceClaim
+		wantMatch bool
+	}{
+		"identical status": {
+			pc:        PreparedClaim{Status: base.Status},
+			claim:     func() *resourceapi.ResourceClaim { return base.DeepCopy() },
+			wantMatch: true,
+		},
+		"both allocations nil": {
+			pc:        PreparedClaim{},
+			claim:     func() *resourceapi.ResourceClaim { return &resourceapi.ResourceClaim{} },
+			wantMatch: true,
+		},
+		"nil vs non-nil allocation": {
+			pc:        PreparedClaim{},
+			claim:     func() *resourceapi.ResourceClaim { return base.DeepCopy() },
+			wantMatch: false,
+		},
+		"ignores status.devices mutations": {
+			pc: PreparedClaim{Status: base.Status},
+			claim: func() *resourceapi.ResourceClaim {
+				c := base.DeepCopy()
+				c.Status.Devices = []resourceapi.AllocatedDeviceStatus{{Driver: DriverName, Pool: "pool", Device: "channel-0"}}
+				return c
+			},
+			wantMatch: true,
+		},
+		"ignores status.reservedFor mutations": {
+			pc: PreparedClaim{Status: base.Status},
+			claim: func() *resourceapi.ResourceClaim {
+				c := base.DeepCopy()
+				c.Status.ReservedFor = []resourceapi.ResourceClaimConsumerReference{{Resource: "pods", Name: "pod-1", UID: "pod-uid-1"}}
+				return c
+			},
+			wantMatch: true,
+		},
+		"ignores other driver results and configs": {
+			pc: PreparedClaim{Status: base.Status},
+			claim: func() *resourceapi.ResourceClaim {
+				c := base.DeepCopy()
+				c.Status.Allocation.Devices.Results = append(
+					c.Status.Allocation.Devices.Results,
+					allocationResult("gpu-req", "gpu.nvidia.com", "gpu-0", nil),
+				)
+				c.Status.Allocation.Devices.Config = append(
+					c.Status.Allocation.Devices.Config,
+					opaqueConfig(t, resourceapi.AllocationConfigSourceClaim, "gpu.nvidia.com", []string{"gpu-req"}, channelConfig("other")),
+				)
+				return c
+			},
+			wantMatch: true,
+		},
+		"different device result for this driver": {
+			pc: PreparedClaim{
+				Status: claimStatus([]resourceapi.DeviceRequestAllocationResult{
+					allocationResult("request", DriverName, "daemon-0", nil),
+				}),
+			},
+			claim:     func() *resourceapi.ResourceClaim { return base.DeepCopy() },
+			wantMatch: false,
+		},
+		"different opaque config for this driver": {
+			pc: PreparedClaim{Status: base.Status},
+			claim: func() *resourceapi.ResourceClaim {
+				c := base.DeepCopy()
+				c.Status.Allocation.Devices.Config = []resourceapi.DeviceAllocationConfiguration{
+					opaqueConfig(t, resourceapi.AllocationConfigSourceClaim, DriverName, []string{"request"}, channelConfig("domain-2")),
+				}
+				return c
+			},
+			wantMatch: false,
+		},
+		"different nodeSelector": {
+			pc: PreparedClaim{Status: base.Status},
+			claim: func() *resourceapi.ResourceClaim {
+				c := base.DeepCopy()
+				c.Status.Allocation.NodeSelector = &corev1.NodeSelector{
+					NodeSelectorTerms: []corev1.NodeSelectorTerm{
+						{MatchExpressions: []corev1.NodeSelectorRequirement{{Key: "nvidia.com/gpu.clique", Operator: corev1.NodeSelectorOpIn, Values: []string{"clique-a"}}}},
+					},
+				}
+				return c
+			},
+			wantMatch: false,
+		},
+		"different AllocationTimestamp": {
+			pc: func() PreparedClaim {
+				c := base.DeepCopy()
+				c.Status.Allocation.AllocationTimestamp = &ts1
+				return PreparedClaim{Status: c.Status}
+			}(),
+			claim: func() *resourceapi.ResourceClaim {
+				c := base.DeepCopy()
+				c.Status.Allocation.AllocationTimestamp = &ts2
+				return c
+			},
+			wantMatch: false,
+		},
+	}
 
-	assert.False(t, claimMatchesPreparedClaim(PreparedClaim{
-		Status: claimStatus([]resourceapi.DeviceRequestAllocationResult{
-			allocationResult("request", DriverName, "daemon-0", nil),
-		}),
-	}, claim))
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tc.wantMatch, claimMatchesPreparedClaim(tc.pc, tc.claim()))
+		})
+	}
+}
+
+func TestPrepareAllowsExpiredPrepareAbortedEntry(t *testing.T) {
+	expired := metav1.NewTime(time.Now().Add(-PrepareAbortedClaimEntryTTL - time.Second))
+
+	tests := map[string]*metav1.Time{
+		"expired AbortedAt": &expired,
+		"nil AbortedAt":     nil,
+	}
+
+	for name, abortedAt := range tests {
+		t.Run(name, func(t *testing.T) {
+			claim := claimWithResults("claim-uid", allocationResult("request", DriverName, "channel-0", nil))
+			checkpoint := checkpointWithClaims(map[string]PreparedClaim{
+				"claim-uid": {
+					CheckpointState: ClaimCheckpointStatePrepareAborted,
+					Status:          claim.Status,
+					Name:            claim.Name,
+					Namespace:       claim.Namespace,
+					AbortedAt:       abortedAt,
+				},
+			})
+			state := testDeviceState()
+			state.checkpointManager = &fakeCheckpointManager{checkpoint: checkpoint}
+			state.config = &Config{flags: &Flags{nodeName: "test-node"}}
+
+			// Expired PrepareAborted entries must not reject Prepare with
+			// "claim prepare was already aborted".
+			_, err := state.Prepare(t.Context(), claim)
+			require.Error(t, err)
+			assert.NotContains(t, err.Error(), "claim prepare was already aborted")
+		})
+	}
 }
 
 func TestMarkClaimPrepareAbortedInCheckpointWritesEntry(t *testing.T) {

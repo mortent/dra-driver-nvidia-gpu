@@ -31,3 +31,15 @@ const (
 func ResourceClaimToString(rc *resourcev1.ResourceClaim) string {
 	return resourceclaimutils.ToString(rc)
 }
+
+// deviceRequestKey returns the overlap-detection key for a non-admin device
+// allocation result. Multi-allocatable devices carry a unique ShareID per
+// allocation share, so including ShareID lets distinct shares of a shared
+// device coexist across claims on a node while still rejecting duplicate
+// allocation of the same share.
+func deviceRequestKey(r resourcev1.DeviceRequestAllocationResult) string {
+	if r.ShareID != nil && *r.ShareID != "" {
+		return r.Device + "/" + string(*r.ShareID)
+	}
+	return r.Device
+}
